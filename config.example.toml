@@ -54,6 +54,21 @@ loomloom_video_run_timeout_seconds = 1800
 # 单次 Edge TTS 流式请求超时时间。慢网络可适当调大，设置为 0 表示禁用超时。
 edge_tts_timeout = 30
 
+# Hard output-duration ceilings. The generated narration is checked before
+# subtitle/material generation, preventing overlong renders and wasted provider calls.
+portrait_max_duration_seconds = 150
+landscape_max_duration_seconds = 600
+
+# Optional persistent transparent watermark overlay, applied to every final video.
+# Relative watermark paths are resolved from the MoneyPrinterTurbo repository root.
+# Use a PNG with alpha transparency; SVG files must be exported to PNG beforehand.
+watermark_enabled = false
+watermark_path = ""
+watermark_position = "top_right" # top_left, top_right, bottom_left, bottom_right
+watermark_width_ratio = 0.12    # fraction of output video width
+watermark_opacity = 1.0         # multiplies the PNG's existing alpha channel
+watermark_margin_ratio = 0.03   # fraction of the shorter output dimension
+
 # Verify TLS certificates for external APIs and material downloads.
 # 默认应保持开启；仅在可信代理或自签名证书环境中临时关闭。
 tls_verify = true

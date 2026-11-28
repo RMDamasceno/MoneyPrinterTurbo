@@ -64,6 +64,48 @@ class TestVideoService(unittest.TestCase):
         vd._runtime_disabled_video_codecs.clear()
         vd._ffmpeg_encoder_exists.cache_clear()
 
+    def test_create_watermark_clip_uses_configured_png_and_preserves_aspect_ratio(self):
+        """A single configured transparent PNG is reused for portrait/landscape renders."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            watermark_path = Path(temp_dir, "channel-watermark.png")
+            vd.Image.new("RGBA", (400, 200), (255, 255, 255, 128)).save(watermark_path)
+            config.app.update(
+                {
+                    "watermark_enabled": True,
+                    "watermark_path": str(watermark_path),
+                    "watermark_position": "top_right",
+                    "watermark_width_ratio": 0.12,
+                    "watermark_opacity": 1.0,
+                    "watermark_margin_ratio": 0.03,
+                }
+            )
+
+            clip = vd._create_watermark_clip(1920, 1080, 5.0)
+            try:
+                self.assertEqual(tuple(clip.size), (230, 115))
+                self.assertEqual(clip.duration, 5.0)
+            finally:
+                vd.close_clip(clip)
+
+    def test_create_watermark_clip_rejects_unhydrated_git_lfs_pointer(self):
+        """A pointer file must never be silently treated as a valid channel logo."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            watermark_path = Path(temp_dir, "watermark.png")
+            watermark_path.write_text(
+                "version https://git-lfs.github.com/spec/v1\\n"
+                "oid sha256:" + "0" * 64 + "\\nsize 33082\\n",
+                encoding="utf-8",
+            )
+            config.app.update(
+                {
+                    "watermark_enabled": True,
+                    "watermark_path": str(watermark_path),
+                }
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "git lfs pull"):
+                vd._create_watermark_clip(1080, 1920, 60.0)
+
     def test_generate_video_rejects_font_outside_directory_before_opening_media(self):
         """WebUI、CLI 或内部调用绕过 API 时，渲染层也必须阻断越界字体。"""
         with tempfile.TemporaryDirectory() as temp_dir:

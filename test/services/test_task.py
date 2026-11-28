@@ -35,6 +35,49 @@ class TestTaskService(unittest.TestCase):
         with tm._cross_post_registry_lock:
             tm._cross_post_futures.clear()
 
+    def test_video_duration_limits_follow_output_aspect_ratio(self):
+        """Portrait output is capped at 150s and landscape output at 600s."""
+        with patch.dict(
+            tm.config.app,
+            {
+                "portrait_max_duration_seconds": 150,
+                "landscape_max_duration_seconds": 600,
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                tm._get_video_duration_limit_seconds("9:16"),
+                150,
+            )
+            self.assertEqual(
+                tm._get_video_duration_limit_seconds("16:9"),
+                600,
+            )
+
+    def test_run_pipeline_rejects_portrait_narration_over_150_seconds(self):
+        """Overlong narration fails before subtitles, material search, or rendering."""
+        params = VideoParams(
+            video_subject="Genesis",
+            video_aspect="9:16",
+            video_source="local",
+            bgm_type="",
+        )
+        state = MemoryState()
+        with (
+            patch.object(tm.utils, "check_ffmpeg_ready", return_value=True),
+            patch.object(tm, "generate_script", return_value="Roteiro"),
+            patch.object(tm, "save_script_data"),
+            patch.object(tm, "generate_audio", return_value=("audio.mp3", 151, None)),
+            patch.object(tm, "generate_final_videos") as generate_final,
+            patch.object(tm.sm, "state", state),
+        ):
+            result = tm.start("portrait-duration-limit", params)
+
+        self.assertEqual(result["state"], tm.const.TASK_STATE_FAILED)
+        self.assertEqual(result["failed_stage"], "duration")
+        self.assertIn("150s", result["error"])
+        generate_final.assert_not_called()
+
     def test_is_task_busy_covers_generation_and_cross_posting(self):
         """删除入口必须同时识别视频生成和跨平台发布的活跃状态。"""
         busy_tasks = (

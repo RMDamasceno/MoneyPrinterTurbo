@@ -1206,6 +1206,91 @@ def subtitle_font_supports_text(font_path: str, text: str) -> bool:
     return _subtitle_font_supports_sample(font_path, sample)
 
 
+def _create_watermark_clip(
+    video_width: int,
+    video_height: int,
+    duration: float,
+):
+    """Create a persistent transparent logo overlay from the configured PNG asset."""
+    if not bool(config.app.get("watermark_enabled", False)):
+        return None
+
+    configured_path = str(config.app.get("watermark_path", "") or "").strip()
+    if not configured_path:
+        raise ValueError(
+            "watermark_enabled is true but app.watermark_path is empty"
+        )
+    if not os.path.isabs(configured_path):
+        configured_path = os.path.join(config.root_dir, configured_path)
+    watermark_path = os.path.realpath(os.path.expanduser(configured_path))
+    if not os.path.isfile(watermark_path):
+        raise FileNotFoundError(
+            f"configured watermark image does not exist: {watermark_path}"
+        )
+
+    with open(watermark_path, "rb") as source:
+        header = source.read(128)
+    if header.startswith(b"version https://git-lfs.github.com/spec/v1"):
+        raise RuntimeError(
+            "watermark image is a Git LFS pointer, not the PNG asset; "
+            "run git lfs pull in the Jornadas da Palavra repository"
+        )
+
+    try:
+        with Image.open(watermark_path) as source_image:
+            image = source_image.convert("RGBA")
+    except Exception as exc:
+        raise ValueError(
+            f"configured watermark must be a readable transparent PNG: {watermark_path}"
+        ) from exc
+
+    width_ratio = float(config.app.get("watermark_width_ratio", 0.12))
+    if not math.isfinite(width_ratio) or not 0.01 <= width_ratio <= 0.25:
+        raise ValueError("app.watermark_width_ratio must be between 0.01 and 0.25")
+    target_width = max(1, round(video_width * width_ratio))
+    target_height = max(1, round(image.height * target_width / image.width))
+    image = image.resize(
+        (target_width, target_height),
+        resample=Image.Resampling.LANCZOS,
+    )
+
+    opacity = float(config.app.get("watermark_opacity", 1.0))
+    if not math.isfinite(opacity) or not 0.0 <= opacity <= 1.0:
+        raise ValueError("app.watermark_opacity must be between 0.0 and 1.0")
+    image.putalpha(
+        image.getchannel("A").point(lambda alpha: int(round(alpha * opacity)))
+    )
+
+    margin_ratio = float(config.app.get("watermark_margin_ratio", 0.03))
+    if not math.isfinite(margin_ratio) or not 0.0 <= margin_ratio <= 0.1:
+        raise ValueError("app.watermark_margin_ratio must be between 0.0 and 0.1")
+    margin = round(min(video_width, video_height) * margin_ratio)
+
+    position = str(config.app.get("watermark_position", "top_right")).strip().lower()
+    positions = {
+        "top_left": (margin, margin),
+        "top_right": (video_width - target_width - margin, margin),
+        "bottom_left": (margin, video_height - target_height - margin),
+        "bottom_right": (
+            video_width - target_width - margin,
+            video_height - target_height - margin,
+        ),
+    }
+    if position not in positions:
+        raise ValueError(
+            "app.watermark_position must be top_left, top_right, bottom_left, or bottom_right"
+        )
+    x, y = positions[position]
+    if x < 0 or y < 0:
+        raise ValueError("watermark dimensions and margins exceed the video canvas")
+
+    return (
+        ImageClip(np.asarray(image), transparent=True)
+        .with_duration(float(duration))
+        .with_position((x, y))
+    )
+
+
 def generate_video(
     video_path: str,
     audio_path: str,
@@ -1462,6 +1547,19 @@ def generate_video(
                 text_clips.append(clip)
             video_clip = CompositeVideoClip([video_clip, *text_clips])
             clip_stack.callback(video_clip.close)
+
+        watermark_clip = _create_watermark_clip(
+            video_width=video_width,
+            video_height=video_height,
+            duration=video_clip.duration,
+        )
+        if watermark_clip is not None:
+            video_clip = CompositeVideoClip(
+                [video_clip, watermark_clip],
+                size=(video_width, video_height),
+            )
+            clip_stack.callback(video_clip.close)
+            logger.info("applied configured channel watermark overlay")
 
         bgm_enabled = bgm_service.should_use_bgm(
             params.bgm_type, params.bgm_volume

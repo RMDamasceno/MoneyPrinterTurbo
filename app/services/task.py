@@ -14,7 +14,7 @@ from loguru import logger
 
 from app.config import config
 from app.models import const
-from app.models.schema import VideoConcatMode, VideoParams
+from app.models.schema import VideoAspect, VideoConcatMode, VideoParams
 from app.services import bgm as bgm_service
 from app.services import (
     elevenlabs_music,
@@ -101,6 +101,25 @@ def _get_video_music_prompt(params: VideoParams) -> str:
     if params.bgm_type == "sonilo" and not prompt:
         prompt = str(params.sonilo_bgm_prompt or "").strip()
     return prompt
+
+
+def _get_video_duration_limit_seconds(video_aspect: VideoAspect | str) -> int:
+    """Return the hard output-duration cap for the selected aspect ratio."""
+    aspect = VideoAspect(video_aspect)
+    if aspect == VideoAspect.portrait:
+        key, default = "portrait_max_duration_seconds", 150
+    else:
+        # The channel uses landscape for episodes. Square remains supported by
+        # the general engine and follows the landscape ceiling.
+        key, default = "landscape_max_duration_seconds", 600
+
+    try:
+        limit = int(config.app.get(key, default))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid app.{key} duration limit") from exc
+    if limit <= 0:
+        raise ValueError(f"app.{key} must be a positive number of seconds")
+    return limit
 
 
 def is_task_busy(task: dict | None) -> bool:
@@ -1558,6 +1577,23 @@ def _run_pipeline(
             "audio",
             "failed to prepare narration audio",
         )
+
+    # Enforce the channel's duration contract before subtitle and material work.
+    # The generated narration determines final video length, so rejecting it here
+    # avoids spending image/video-provider credits on an overlong script.
+    if stop_at == "video":
+        duration_limit = _get_video_duration_limit_seconds(params.video_aspect)
+        if audio_duration > duration_limit:
+            aspect = VideoAspect(params.video_aspect).value
+            return _mark_task_failed(
+                task_id,
+                "duration",
+                (
+                    f"generated narration is {audio_duration}s, exceeding the "
+                    f"{duration_limit}s limit for {aspect} videos; shorten the "
+                    "script and regenerate the narration"
+                ),
+            )
 
     sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=30)
 
