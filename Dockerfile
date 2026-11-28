@@ -103,8 +103,9 @@ RUN export UV_HTTP_TIMEOUT=60 UV_HTTP_RETRIES=3; \
 # Now copy the rest of the codebase into the image
 COPY . .
 
-# Expose the port the app runs on
-EXPOSE 8501
+# Expose the WebUI and local OAuth callback ports.
+# docker-compose.release.yml uses host networking; the API listens on 8080.
+EXPOSE 8501 33521 8080
 
 # 容器内部必须监听 0.0.0.0，宿主机仍通过 docker 端口映射限制为 127.0.0.1。
 # browser.serverAddress 只决定浏览器展示的访问地址，不能替代 server.address。

@@ -8,6 +8,7 @@ import base64
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, field
+import errno
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -40,6 +41,7 @@ _attempts_lock = threading.RLock()
 _attempts = {}
 UI_LOCK_TIMEOUT = 0.5
 AUTH_TIMEOUT = 90
+DEFAULT_CALLBACK_PORT = 33521
 TERMINAL_REFRESH_ERRORS = frozenset(
     {
         "invalid_grant",
@@ -56,6 +58,8 @@ ERROR_MESSAGES = {
     "network_error": "Could not connect to OpenAI. Check the network and try again.",
     "invalid_response": "OpenAI returned an invalid response.",
     "login_failed": "Could not complete ChatGPT sign-in. Start sign-in again.",
+    "callback_port_invalid": "CHATGPT_OAUTH_CALLBACK_PORT must be an integer between 1 and 65535.",
+    "callback_port_in_use": "ChatGPT OAuth callback port {port} is already in use. Close the process using it or set CHATGPT_OAUTH_CALLBACK_PORT to another free port.",
     "expired": "The sign-in request expired. Start sign-in again.",
     "changed": "The account changed or sign-in was cancelled. Start again.",
     "not_connected": "Connect your ChatGPT account in the OpenAI - ChatGPT (Native OAuth) settings first.",
@@ -527,7 +531,27 @@ def _listen(attempt):
         attempt.server.server_close()
 
 
+def _callback_port():
+    raw = os.environ.get("CHATGPT_OAUTH_CALLBACK_PORT", "").strip()
+    if not raw:
+        return DEFAULT_CALLBACK_PORT
+    try:
+        port = int(raw, 10)
+    except (TypeError, ValueError):
+        raise ChatGPTError("callback_port_invalid") from None
+    if not 1 <= port <= 65535:
+        raise ChatGPTError("callback_port_invalid")
+    return port
+
+
+def _callback_bind_host():
+    host = os.environ.get("CHATGPT_OAUTH_CALLBACK_BIND_HOST", "127.0.0.1").strip()
+    return host or "127.0.0.1"
+
+
 def begin_login(*, new_account=False, enable_plan=False):
+    callback_port = _callback_port()
+    callback_bind_host = _callback_bind_host()
     with _store_lock():
         data = _load()
         data["host_id"] = data.get("host_id") or "urn:uuid:" + str(uuid4())
@@ -544,8 +568,10 @@ def begin_login(*, new_account=False, enable_plan=False):
             profile.get("subject", ""),
         )
     try:
-        server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
-    except OSError:
+        server = HTTPServer((callback_bind_host, callback_port), _CallbackHandler)
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE or getattr(error, "winerror", None) == 10048:
+            raise ChatGPTError("callback_port_in_use", port=callback_port) from None
         raise ChatGPTError("login_failed") from None
     server.timeout = 0.5
     server.attempt = attempt

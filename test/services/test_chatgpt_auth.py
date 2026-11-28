@@ -1,6 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import socket
 import time
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -13,9 +14,17 @@ import requests
 from app.services import chatgpt_auth as auth
 
 
+def _free_loopback_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
 @pytest.fixture(autouse=True)
 def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "_credential_path", lambda: tmp_path / "auth.bin")
+    monkeypatch.setenv("CHATGPT_OAUTH_CALLBACK_PORT", str(_free_loopback_port()))
+    monkeypatch.setenv("CHATGPT_OAUTH_CALLBACK_BIND_HOST", "0.0.0.0")
     yield
     for attempt in list(auth._attempts.values()):
         if attempt.status == "pending":
@@ -96,10 +105,72 @@ def issuer(monkeypatch, signing_key):
 def authorize(client="oaiapp_test", **options):
     flow = auth.begin_login(**options)
     attempt = auth._attempts[flow["id"]]
-    auth._complete_login(
-        attempt, {"state": attempt.state, "code": "synthetic-code", "client_id": client}
-    )
+    with requests.Session() as browser:
+        browser.trust_env = False
+        response = browser.get(
+            attempt.redirect_uri,
+            params={
+                "state": attempt.state,
+                "code": "synthetic-code",
+                "client_id": client,
+            },
+            timeout=5,
+        )
+    assert response.status_code == 200
+    deadline = time.monotonic() + 2
+    while attempt.server.fileno() != -1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert attempt.server.fileno() == -1
     return flow
+
+
+def test_callback_bind_host_defaults_to_loopback_and_accepts_container_override(
+    monkeypatch,
+):
+    monkeypatch.delenv("CHATGPT_OAUTH_CALLBACK_BIND_HOST", raising=False)
+    assert auth._callback_bind_host() == "127.0.0.1"
+    monkeypatch.setenv("CHATGPT_OAUTH_CALLBACK_BIND_HOST", "0.0.0.0")
+    assert auth._callback_bind_host() == "0.0.0.0"
+
+
+def test_callback_port_defaults_to_static_value_and_accepts_override(monkeypatch):
+    monkeypatch.delenv("CHATGPT_OAUTH_CALLBACK_PORT", raising=False)
+    assert auth._callback_port() == 33521
+    monkeypatch.setenv("CHATGPT_OAUTH_CALLBACK_PORT", "33522")
+    assert auth._callback_port() == 33522
+
+
+@pytest.mark.parametrize("value", ["0", "65536", "not-a-port"])
+def test_callback_port_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setenv("CHATGPT_OAUTH_CALLBACK_PORT", value)
+    with pytest.raises(auth.ChatGPTError) as error:
+        auth._callback_port()
+    assert error.value.key == "chatgpt.oauth.callback_port_invalid"
+
+
+def test_begin_login_uses_configured_static_callback_port(issuer, monkeypatch):
+    port = _free_loopback_port()
+    monkeypatch.setenv("CHATGPT_OAUTH_CALLBACK_PORT", str(port))
+    flow = auth.begin_login()
+    attempt = auth._attempts[flow["id"]]
+    parsed = urlsplit(attempt.redirect_uri)
+    assert parsed.scheme == "http"
+    assert parsed.hostname == "127.0.0.1"
+    assert attempt.server.server_address[0] == "0.0.0.0"
+    assert parsed.port == port
+    assert parsed.path == "/auth/callback"
+
+
+def test_begin_login_reports_callback_port_conflict(issuer, monkeypatch):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("CHATGPT_OAUTH_CALLBACK_PORT", str(port))
+        with pytest.raises(auth.ChatGPTError) as error:
+            auth.begin_login()
+    assert error.value.key == "chatgpt.oauth.callback_port_in_use"
+    assert str(port) in str(error.value)
 
 
 def test_real_loopback_callback_registers_and_saves_verified_identity(issuer):

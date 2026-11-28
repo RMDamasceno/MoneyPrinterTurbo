@@ -28,17 +28,45 @@ Native sign-in, cancellation and disconnect never modify device-flow credentials
 
 1. Run MoneyPrinterTurbo and select **OpenAI - ChatGPT (Native OAuth)**.
 2. Choose **Continue with ChatGPT**, then open the OpenAI authorization page.
-3. Sign in and authorize this application. The browser returns to a temporary
-   `http://127.0.0.1:<port>/auth/callback` listener owned by the Python process.
+3. Sign in and authorize this application. The browser returns to the fixed
+   `http://127.0.0.1:33521/auth/callback` listener owned by the Python process.
 4. Return to settings, select an account-listed model, and test the connection
    or generate a script and search terms.
 
-The browser and Python runtime must run on the same computer. This implementation
-has no remote callback forwarding or credential transfer for Docker/remote VMs.
-Selecting native OAuth in a remotely accessed WebUI does not make the callback
-reachable. Use the separately available Codex provider where that flow works,
-or explicitly configure another provider. Voice and video services remain
-separately configured.
+The browser and MoneyPrinterTurbo runtime must run on the same computer.
+The callback listens on `127.0.0.1:33521` by default. Set
+`CHATGPT_OAUTH_CALLBACK_PORT` to another free TCP port if 33521 is occupied.
+
+### Docker Desktop and FreeLLMAPI running on Windows
+
+The release Compose file builds the checked-out source and publishes the WebUI
+(8501), API (8080), and OAuth callback (33521 by default) only on host loopback,
+using `127.0.0.1`. The callback listener binds inside the WebUI container and
+Docker forwards the published host port. No host-networking feature or shared
+Docker network is required.
+
+When FreeLLMAPI runs as a native Windows desktop app or Windows service on port
+31415, containers must reach it through Docker Desktop's host gateway:
+
+```text
+http://host.docker.internal:31415/v1
+```
+
+In MoneyPrinterTurbo LLM settings, select the OpenAI provider, set Base URL to
+that address, API Key to the FreeLLMAPI unified key, and Model to `auto`.
+The release Compose adds `host.docker.internal` to `NO_PROXY`/ `no_proxy`
+so a configured outbound proxy does not intercept local traffic.
+
+Do not use `localhost:31415` or `127.0.0.1:31415` from a MoneyPrinterTurbo
+container: those addresses refer to the container itself. The FreeLLMAPI
+Windows process must listen on an interface reachable from Docker Desktop, not
+only on the Windows loopback address. Keep Windows Firewall scoped to the
+Docker/host access required; do not expose the service to the public network.
+
+If the callback port is occupied, set `CHATGPT_OAUTH_CALLBACK_PORT` before
+running Compose, for example `33522`. Compose publishes that same port on
+`127.0.0.1` and passes it to the callback listener.
+Voice and video services remain separately configured.
 
 ## Registrations and storage
 
